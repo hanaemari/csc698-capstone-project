@@ -16,12 +16,12 @@ Retrieval runs locally with sentence embeddings — no embedding API — and gen
 
 This repository began as a **CSC 698 group capstone project**, built collaboratively by a three-person
 team. The original project delivered the working product: the chat frontend, the Express backend, the
-curated corpus with lexical retrieval, LLM integration, the citation system, and the QA pass. In that
-phase Hana Emari worked primarily on **Frontend / QA**.
+curated corpus with lexical retrieval, LLM integration, the citation system, and the QA pass. My role in
+that phase was primarily **Frontend / QA**.
 
-After the capstone concluded, this fork continued as **independently developed work** by Hana Emari.
-That later work is where the semantic retrieval, provider architecture, session model, and
-safety/reliability changes come from — it was not part of the original group project.
+After the capstone concluded, I continued this fork as **independently developed work**. That later work
+is where the semantic retrieval, provider architecture, session model, and safety/reliability changes
+come from — none of it was part of the original group project.
 
 | Phase | Development |
 | --- | --- |
@@ -107,7 +107,7 @@ calls an external API.
 
 ## Key Improvements After the Original Capstone
 
-These were added during continued development of this fork, not in the original group project.
+I added these during continued development of this fork; none were part of the original group project.
 
 | Area | Improvement |
 | --- | --- |
@@ -132,8 +132,8 @@ These were added during continued development of this fork, not in the original 
 
 ## Verified Results
 
-Development verification results actually observed while building this fork. These are **not** a formal
-benchmark — no precision/recall, latency, or safety scoring was measured.
+Verification results I actually observed while building this fork. These are **not** a formal
+benchmark — I did not measure precision/recall, latency, or safety scoring.
 
 | Test | Result |
 | --- | --- |
@@ -279,13 +279,12 @@ The original CSC 698 capstone project and its role split:
 
 ### Continued Development
 
-After the capstone concluded, **Hana Emari** continued developing this fork independently. That work
-covers the RAG and retrieval changes (semantic embeddings, cosine ranking, lexical fallback and its
-fixes, health gating), backend and session architecture (per-session history, scoped reset,
-environment-driven configuration), LLM and provider integration (Anthropic Claude, the provider
-abstraction, local embeddings), safety and output handling (HTML sanitization, citation gating fixes,
-degraded-response handling), frontend improvements (follow-up chips, safe citation rendering), and the
-verification described above.
+After the capstone concluded, I continued developing this fork independently. My work covers the RAG and
+retrieval changes (semantic embeddings, cosine ranking, lexical fallback and its fixes, health gating),
+backend and session architecture (per-session history, scoped reset, environment-driven configuration),
+LLM and provider integration (Anthropic Claude, the provider abstraction, local embeddings), safety and
+output handling (HTML sanitization, citation gating fixes, degraded-response handling), frontend
+improvements (follow-up chips, safe citation rendering), and the verification described above.
 
 The original frontend, Express foundation, curated corpus, prompt structure, and citation concept
 remain the team's work.
