@@ -1,7 +1,7 @@
 {
   "name": "csc698-capstone-project",
   "version": "1.0.0",
-  "description": "AI Medical Support Chatbot (CSC 698) - RAG + GPT-4.1-mini",
+  "description": "AI Medical Support Chatbot (CSC 698) - RAG + Claude + local embeddings",
   "main": "server.js",
   "type": "module",
   "directories": {
@@ -19,8 +19,9 @@
     "chatbot",
     "medical",
     "rag",
-    "openai",
-    "gpt-4.1-mini",
+    "anthropic",
+    "claude",
+    "embeddings",
     "express"
   ],
   "author": "",
@@ -30,10 +31,11 @@
   },
   "homepage": "https://github.com/zoebowe/csc698-capstone-project#readme",
   "dependencies": {
+    "@anthropic-ai/sdk": "^0.116.0",
+    "@huggingface/transformers": "^4.2.0",
     "cors": "^2.8.5",
     "dotenv": "^17.2.3",
-    "express": "^5.2.1",
-    "openai": "^4.67.3"
+    "express": "^5.2.1"
   },
   "devDependencies": {
     "nodemon": "^3.1.11"

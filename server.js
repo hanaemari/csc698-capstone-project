@@ -1,31 +1,45 @@
+// Must stay the first import: ES modules are evaluated in source order, and the
+// lib modules below read process.env while they initialize. Loading .env from
+// the body of this file would run too late for them to see it.
+import "dotenv/config";
+
 import express from "express";
 import cors from "cors";
-import dotenv from "dotenv";
 import fs from "fs";
 import path from "path";
+import crypto from "crypto";
 import { fileURLToPath } from "url";
-import OpenAI from "openai";
-
-dotenv.config();
+import { numberFromEnv } from "./lib/config.js";
+import { generateText, llmModel, llmProvider, llmReady } from "./lib/llm.js";
+import {
+  embedTexts,
+  embeddingModel,
+  embeddingsReady,
+  initEmbeddings
+} from "./lib/embeddings.js";
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = numberFromEnv("PORT", 3000, { min: 1, max: 65535, integer: true });
 
 // ---------------------------------------------------------
-// 0) OpenAI setup (generation only, NO embeddings)
+// 0) Providers
+//     Generation goes through lib/llm.js (Anthropic today),
+//     embeddings through lib/embeddings.js (local, no key).
 // ---------------------------------------------------------
 
-const openaiApiKey = process.env.OPENAI_API_KEY;
-const COMPLETION_MODEL = process.env.OPENAI_MODEL || "gpt-4.1-mini";
+// Number of question/answer exchanges kept per session.
+const MAX_CONVERSATION_EXCHANGES = numberFromEnv(
+  "MAX_CONVERSATION_EXCHANGES",
+  6,
+  { min: 1, max: 50, integer: true }
+);
 
-let openaiClient = null;
-
-if (!openaiApiKey) {
-  console.warn("No OPENAI_API_KEY found. Using mock responses only.");
-} else {
-  openaiClient = new OpenAI({ apiKey: openaiApiKey });
-  console.log(`OpenAI client initialized with model ${COMPLETION_MODEL}`);
-}
+// Passages handed to the summarization stage.
+const RETRIEVAL_TOP_K = numberFromEnv("RETRIEVAL_TOP_K", 3, {
+  min: 1,
+  max: 20,
+  integer: true
+});
 
 // ---------------------------------------------------------
 // 1) Basic Express setup
@@ -36,7 +50,8 @@ const __dirname = path.dirname(__filename);
 
 app.use(cors());
 app.use(express.json());
-app.use(express.static("public"));
+// __dirname-relative so the server can be started from any working directory.
+app.use(express.static(path.join(__dirname, "public")));
 
 // ---------------------------------------------------------
 // Shared disclaimer text
@@ -103,17 +118,37 @@ try {
 // 3) Lexical tokenizer + Jaccard retrieval (RAG)
 // ---------------------------------------------------------
 
+// Common English words carry no retrieval signal. Without this list a query
+// like "Why is the sky blue?" matches any document containing "the".
+const STOPWORDS = new Set([
+  "the", "and", "but", "for", "nor", "yet", "you", "your", "yours", "our",
+  "ours", "his", "her", "hers", "its", "their", "theirs", "this", "that",
+  "these", "those", "who", "whom", "whose", "what", "which", "when", "where",
+  "why", "how", "are", "was", "were", "been", "being", "have", "has", "had",
+  "having", "does", "did", "doing", "can", "could", "should", "would", "shall",
+  "will", "may", "might", "must", "not", "with", "without", "from", "into",
+  "onto", "over", "under", "about", "after", "before", "between", "during",
+  "than", "then", "there", "here", "some", "any", "all", "each", "every",
+  "other", "such", "own", "same", "too", "very", "just", "also", "more",
+  "most", "much", "many", "get", "got", "make", "made", "like", "want",
+  "need", "know", "tell", "say", "said", "one", "two", "way", "thing",
+  "things", "please", "help"
+]);
+
 function tokenize(text) {
   return (text || "")
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, " ")
     .split(/\s+/)
-    .filter((t) => t.length > 2);
+    .filter((t) => t.length > 2 && !STOPWORDS.has(t));
 }
 
+// Index the title alongside the body, matching what the semantic index embeds.
+// Titles carry the topical term, so without them a query for "sore throat"
+// ranks "Sore Throat Overview" below documents that merely mention the words.
 const corpusWithTokens = medicalCorpus.map((doc) => ({
   ...doc,
-  tokens: new Set(tokenize(doc.text))
+  tokens: new Set(tokenize(`${doc.title || ""} ${doc.text}`))
 }));
 
 function jaccardSimilarity(setA, setB) {
@@ -127,7 +162,15 @@ function jaccardSimilarity(setA, setB) {
   return unionSize === 0 ? 0 : intersection / unionSize;
 }
 
-function retrieveRelevantPassages(question, k = 3) {
+// A single shared content word between a short query and a short document
+// still scores above zero, so require a floor rather than accepting any match.
+const LEXICAL_MIN_SCORE = numberFromEnv("LEXICAL_MIN_SCORE", 0.04, {
+  min: 0,
+  max: 1
+});
+
+// Kept as the fallback path for when embeddings are unavailable.
+function retrieveLexicalPassages(question, k = RETRIEVAL_TOP_K) {
   if (!corpusWithTokens.length || !question) return [];
 
   const qTokens = new Set(tokenize(question));
@@ -137,10 +180,146 @@ function retrieveRelevantPassages(question, k = 3) {
       doc,
       score: jaccardSimilarity(qTokens, doc.tokens)
     }))
-    .filter((item) => item.score > 0);
+    .filter((item) => item.score >= LEXICAL_MIN_SCORE);
 
   scored.sort((a, b) => b.score - a.score);
   return scored.slice(0, k).map((item) => item.doc);
+}
+
+// ---------------------------------------------------------
+// 3a) Local embedding semantic retrieval
+//      Corpus embeddings are computed once at startup and
+//      held in memory (41 chunks — no vector DB needed).
+// ---------------------------------------------------------
+
+const SIMILARITY_THRESHOLD = numberFromEnv("SEMANTIC_MIN_SIMILARITY", 0.25, {
+  min: 0,
+  max: 1
+});
+
+// A semantic match this strong is treated as evidence that the question is
+// health-related even when it contains no keyword from the list (§3b).
+const HEALTH_SEMANTIC_CONFIDENCE = numberFromEnv(
+  "HEALTH_SEMANTIC_CONFIDENCE",
+  0.3,
+  { min: 0, max: 1 }
+);
+
+// Parallel array to medicalCorpus: corpusEmbeddings[i] belongs to medicalCorpus[i].
+let corpusEmbeddings = [];
+let semanticReady = false;
+
+function cosineSimilarity(a, b) {
+  if (!a || !b || a.length !== b.length) return 0;
+
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+  if (normA === 0 || normB === 0) return 0;
+  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+}
+
+async function initSemanticIndex() {
+  if (!medicalCorpus.length) {
+    console.warn("Semantic retrieval disabled: corpus is empty.");
+    return;
+  }
+
+  // Loads the local model. No API key and no outbound request per query.
+  const loaded = await initEmbeddings();
+  if (!loaded) {
+    console.warn(
+      "Semantic retrieval unavailable. Falling back to lexical Jaccard retrieval."
+    );
+    return;
+  }
+
+  try {
+    corpusEmbeddings = await embedTexts(
+      medicalCorpus.map((doc) => `${doc.title}\n${doc.text}`)
+    );
+    semanticReady = corpusEmbeddings.length === medicalCorpus.length;
+
+    if (semanticReady) {
+      console.log(
+        `Semantic index ready: ${corpusEmbeddings.length} chunk embeddings via local model ${embeddingModel()}.`
+      );
+    } else {
+      console.warn(
+        "Semantic index incomplete; falling back to lexical retrieval."
+      );
+    }
+  } catch (err) {
+    corpusEmbeddings = [];
+    semanticReady = false;
+    console.warn(
+      "Could not build semantic index; falling back to lexical retrieval.",
+      err.message
+    );
+  }
+}
+
+// Returns an array of docs when semantic search ran (possibly empty if nothing
+// cleared the threshold), or null when semantic search is unavailable.
+async function retrieveSemanticPassages(question, k = RETRIEVAL_TOP_K) {
+  if (!semanticReady || !question) return null;
+
+  let queryEmbedding;
+  try {
+    const [vector] = await embedTexts([question]);
+    queryEmbedding = vector;
+  } catch (err) {
+    console.warn(
+      "Query embedding failed; falling back to lexical retrieval.",
+      err.message
+    );
+    return null;
+  }
+  if (!queryEmbedding) return null;
+
+  const scored = medicalCorpus
+    .map((doc, idx) => ({
+      doc,
+      score: cosineSimilarity(queryEmbedding, corpusEmbeddings[idx])
+    }))
+    .filter((item) => item.score >= SIMILARITY_THRESHOLD);
+
+  scored.sort((a, b) => b.score - a.score);
+
+  // Remember the best score so the health-question gate can use semantic
+  // evidence instead of relying on the keyword list alone.
+  lastSemanticTopScore = scored.length ? scored[0].score : 0;
+
+  return scored.slice(0, k).map((item) => item.doc);
+}
+
+// Which retriever produced the last result set — for the /ask log line only.
+let lastRetrievalMode = "none";
+
+// Best cosine score from the last semantic search, 0 when nothing scored.
+let lastSemanticTopScore = 0;
+
+// Semantic first. Lexical Jaccard is used when embeddings are unavailable AND
+// when semantic search ran but nothing cleared the threshold, so a query the
+// lexical retriever would have matched is not answered without context.
+// This is a fallback, not hybrid scoring: the two score sets are never mixed.
+async function retrieveRelevantPassages(question, k = RETRIEVAL_TOP_K) {
+  lastSemanticTopScore = 0;
+
+  const semantic = await retrieveSemanticPassages(question, k);
+
+  if (semantic && semantic.length) {
+    lastRetrievalMode = "semantic";
+    return semantic;
+  }
+
+  lastRetrievalMode = semantic === null ? "lexical" : "lexical-fallback";
+  return retrieveLexicalPassages(question, k);
 }
 
 // ---------------------------------------------------------
@@ -225,39 +404,108 @@ const HEALTH_KEYWORDS = [
   "hospital",
   "clinic",
   "urgent care",
+  // Safe to keep only because matching is word-boundary based: as a substring
+  // "er" also hits "weather", "computers", and "where".
   "er",
   "emergency"
 ];
 
+// Collapses text to single-space-separated words wrapped in spaces, so a
+// keyword can be tested as " keyword " — word-boundary matching that still
+// supports multi-word keywords like "short of breath".
+function padWords(text) {
+  const words = (text || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  return ` ${words.join(" ")} `;
+}
+
 function isLikelyHealthQuestion(text) {
-  const lower = (text || "").toLowerCase();
-  return HEALTH_KEYWORDS.some((kw) => lower.includes(kw));
+  const padded = padWords(text);
+  return HEALTH_KEYWORDS.some((kw) => padded.includes(` ${kw} `));
 }
 
 // Looks at last 2 user turns for health-related context
-function recentConversationLooksHealthRelated() {
-  const userTurns = conversationHistory.filter((t) => t.role === "user");
+function recentConversationLooksHealthRelated(history) {
+  const userTurns = history.filter((t) => t.role === "user");
   const recent = userTurns.slice(-2);
   return recent.some((t) => isLikelyHealthQuestion(t.content));
 }
 
 // ---------------------------------------------------------
-// 4) Conversation memory (single-session, in-memory)
+// 4) Conversation memory (per-session, in-memory)
+//     Each browser gets a session id cookie; the history for
+//     that id lives in the `sessions` map. Cleared on restart.
 // ---------------------------------------------------------
 
-const MAX_TURNS = 6;
-let conversationHistory = [];
+const MAX_TURNS = MAX_CONVERSATION_EXCHANGES;
+const SESSION_COOKIE = "chat_sid";
+const SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours idle
+const MAX_SESSIONS = 5000;
 
-function addToHistory(role, content) {
-  conversationHistory.push({ role, content });
-  if (conversationHistory.length > MAX_TURNS * 2) {
-    conversationHistory = conversationHistory.slice(-MAX_TURNS * 2);
+// sessionId -> { history: [{ role, content }], lastSeen: number }
+const sessions = new Map();
+
+function parseCookies(header) {
+  const out = {};
+  (header || "").split(";").forEach((part) => {
+    const eq = part.indexOf("=");
+    if (eq === -1) return;
+    const key = part.slice(0, eq).trim();
+    if (key) out[key] = part.slice(eq + 1).trim();
+  });
+  return out;
+}
+
+function pruneSessions(now) {
+  for (const [id, session] of sessions) {
+    if (now - session.lastSeen > SESSION_TTL_MS) {
+      sessions.delete(id);
+    }
+  }
+  // Hard cap so a flood of one-off clients can't grow memory forever.
+  // Map iteration is insertion-ordered, so this drops the oldest entries.
+  while (sessions.size > MAX_SESSIONS) {
+    sessions.delete(sessions.keys().next().value);
   }
 }
 
-function buildHistoryBlock() {
-  if (!conversationHistory.length) return "No previous conversation.";
-  return conversationHistory
+// Finds the caller's conversation, creating (and cookie-ing) one if needed.
+function getSession(req, res) {
+  const now = Date.now();
+  pruneSessions(now);
+
+  const existingId = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+  let session = existingId ? sessions.get(existingId) : null;
+
+  if (!session) {
+    const id = crypto.randomUUID();
+    session = { history: [], lastSeen: now };
+    sessions.set(id, session);
+    res.cookie(SESSION_COOKIE, id, {
+      httpOnly: true,
+      sameSite: "lax",
+      path: "/",
+      maxAge: SESSION_TTL_MS
+    });
+  }
+
+  session.lastSeen = now;
+  return session;
+}
+
+function addToHistory(session, role, content) {
+  session.history.push({ role, content });
+  if (session.history.length > MAX_TURNS * 2) {
+    session.history = session.history.slice(-MAX_TURNS * 2);
+  }
+}
+
+function buildHistoryBlock(history) {
+  if (!history.length) return "No previous conversation.";
+  return history
     .map((turn) =>
       turn.role === "user"
         ? `User: ${turn.content}`
@@ -267,63 +515,138 @@ function buildHistoryBlock() {
 }
 
 // ---------------------------------------------------------
+// 4a) Sanitize model HTML + extract plain text
+//      The answer string goes straight into innerHTML on the
+//      client, so it is filtered here rather than trusting
+//      the model (or a prompt-injected corpus document).
+// ---------------------------------------------------------
+
+// Formatting tags only. Everything else is unwrapped, and attributes are
+// dropped unconditionally — that removes href, style, and every on* handler.
+const ALLOWED_HTML_TAGS = new Set([
+  "p", "br", "ul", "ol", "li", "strong", "em", "b", "i", "h3", "h4"
+]);
+
+// Elements whose text content is itself dangerous, so content is dropped too.
+const VOID_CONTENT_TAGS = "script|style|iframe|object|embed|template|svg|math";
+
+// Escapes text that sits between tags. `&` is only escaped when it does not
+// already begin an entity, so "&amp;" and "&nbsp;" survive intact.
+function escapeHtmlText(text) {
+  return text
+    .replace(/&(?!#?[a-zA-Z0-9]+;)/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function sanitizeAnswerHtml(html) {
+  if (typeof html !== "string") return "";
+
+  const stripped = html
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(
+      new RegExp(`<\\s*(${VOID_CONTENT_TAGS})\\b[\\s\\S]*?<\\s*/\\s*\\1\\s*>`, "gi"),
+      ""
+    )
+    .replace(
+      new RegExp(`<\\s*/?\\s*(${VOID_CONTENT_TAGS})\\b[^>]*>`, "gi"),
+      ""
+    );
+
+  // Rewrite each tag: allowlisted ones are re-emitted bare, the rest are
+  // removed. Anything that is not a tag is escaped, so a stray "<" left by the
+  // model cannot open an element.
+  const tagPattern = /<\s*(\/?)\s*([a-zA-Z][a-zA-Z0-9]*)\b[^>]*>/g;
+  let out = "";
+  let cursor = 0;
+  let match;
+
+  while ((match = tagPattern.exec(stripped)) !== null) {
+    out += escapeHtmlText(stripped.slice(cursor, match.index));
+
+    const isClosing = Boolean(match[1]);
+    const name = match[2].toLowerCase();
+    if (ALLOWED_HTML_TAGS.has(name)) {
+      out += isClosing ? `</${name}>` : `<${name}>`;
+    }
+
+    cursor = tagPattern.lastIndex;
+  }
+  out += escapeHtmlText(stripped.slice(cursor));
+
+  return out.trim();
+}
+
+// Conversation history is replayed into later prompts, so store readable text
+// instead of markup — fewer tokens and no tag noise for the model.
+function htmlToPlainText(html) {
+  return String(html || "")
+    .replace(/<\s*br\s*\/?\s*>/gi, "\n")
+    .replace(/<\s*\/\s*(p|li|ul|ol|h[1-6])\s*>/gi, "\n")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0?39;|&apos;/gi, "'")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+// ---------------------------------------------------------
 // 5) Shared mock response (when OpenAI is missing or errors)
 // ---------------------------------------------------------
 
-function buildBaseSourcesFromCorpus() {
-  if (!medicalCorpus || !medicalCorpus.length) {
-    // default to 3 well-known orgs if corpus is missing
-    return ["CDC", "Mayo Clinic", "MedlinePlus"];
-  }
-
-  const uniqueSources = [];
-  const seen = new Set();
-
-  for (const doc of medicalCorpus) {
-    if (!seen.has(doc.source)) {
-      seen.add(doc.source);
-      uniqueSources.push(doc.source);
-    }
-    if (uniqueSources.length >= 3) break;
-  }
-
-  return uniqueSources;
+// A citation is { name, title, url } so the UI can render a real link.
+function toCitation(doc) {
+  return {
+    name: doc.source,
+    title: doc.title || doc.source,
+    url: doc.url || null
+  };
 }
 
-function buildMockResponse(question, isFallback = false) {
-  const baseSources = buildBaseSourcesFromCorpus();
-
+// Static answers must not imply they were grounded in the corpus, so callers
+// pass in whatever retrieval actually produced — usually nothing.
+function buildMockResponse(question, isFallback = false, sources = []) {
   return {
     answer:
       "Here is a general, non-diagnostic explanation based on common medical guidance. " +
       "Because this is a demo, the information may be incomplete. For personalized advice, talk to a licensed healthcare provider.\n\n" +
       `You asked: '${question}'. Reputable organizations such as CDC, Mayo Clinic, and MedlinePlus emphasize lifestyle support, monitoring symptoms, and seeking timely care for red-flag signs like trouble breathing, chest pain, or sudden confusion.`,
-    sources: baseSources,
+    sources,
     disclaimer:
       (isFallback
         ? "The main model is temporarily unavailable, so this answer is based on a static template and may be less accurate. "
         : "") + BASE_DISCLAIMER,
-    followUps: []
+    followUps: [],
+    // Static template, not a model answer — true for both mock mode and the
+    // post-error fallback so clients and monitoring can tell them apart.
+    degraded: true
   };
 }
 
 function buildSourcesFromRetrieved(retrieved, maxSources = 2) {
-  if (!retrieved || !retrieved.length) {
-    return buildBaseSourcesFromCorpus();
-  }
+  // No retrieval means no citations. Never substitute stand-in sources.
+  if (!retrieved || !retrieved.length) return [];
 
   const unique = [];
   const seen = new Set();
 
+  // Dedupe by url when we have one, otherwise by org name, so two chunks of
+  // the same article don't show up as two citations.
   for (const doc of retrieved) {
-    if (!seen.has(doc.source)) {
-      seen.add(doc.source);
-      unique.push(doc.source);
+    const key = doc.url || doc.source;
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(toCitation(doc));
     }
     if (unique.length >= maxSources) break;
   }
 
-  return unique.length ? unique : buildBaseSourcesFromCorpus();
+  return unique;
 }
 
 // ---------------------------------------------------------
@@ -339,24 +662,44 @@ app.post("/ask", async (req, res) => {
       .json({ error: "Missing 'question' field in request body." });
   }
 
-  addToHistory("user", question);
+  const session = getSession(req, res);
+
+  addToHistory(session, "user", question);
 
   // Heuristic: should we TREAT this message as health-related?
   // - yes if this question looks health-related OR
   // - recent user questions looked health-related (for follow-ups like "what should I do next?")
   const looksHealthNow = isLikelyHealthQuestion(question);
-  const recentHealthContext = recentConversationLooksHealthRelated();
-  const treatAsHealth = looksHealthNow || recentHealthContext;
+  const recentHealthContext = recentConversationLooksHealthRelated(
+    session.history
+  );
+  let treatAsHealth = looksHealthNow || recentHealthContext;
 
-  if (!openaiClient) {
+  if (!llmReady()) {
+    // No retrieval ran, so there is nothing legitimate to cite.
     const mock = buildMockResponse(question);
-    addToHistory("assistant", mock.answer);
+    addToHistory(session, "assistant", mock.answer);
     return res.json(mock);
   }
 
+  // Declared out here so the error path below can still cite whatever
+  // retrieval legitimately produced before the failure.
+  let retrieved = [];
+
   try {
-    // 6a) Retrieve relevant passages
-    const retrieved = retrieveRelevantPassages(question, 3);
+    // 6a) Retrieve relevant passages (semantic, lexical fallback)
+    retrieved = await retrieveRelevantPassages(question);
+
+    // The keyword list cannot cover clinical vocabulary like "dyspnea", so a
+    // confident semantic match also counts as evidence that this is a health
+    // question. Off-topic questions score far below the bar and stay excluded.
+    if (
+      !treatAsHealth &&
+      lastRetrievalMode === "semantic" &&
+      lastSemanticTopScore >= HEALTH_SEMANTIC_CONFIDENCE
+    ) {
+      treatAsHealth = true;
+    }
 
     // 6b) Summarize RAG context
     let ragSummary = "No clearly relevant documents were found in the corpus.";
@@ -379,12 +722,7 @@ ${retrieved
   .join("\n\n")}
       `.trim();
 
-      const summaryResult = await openaiClient.responses.create({
-        model: COMPLETION_MODEL,
-        input: summaryPrompt
-      });
-
-      ragSummary = (summaryResult.output_text || "").trim();
+      ragSummary = (await generateText(summaryPrompt)).trim();
     }
 
     // 6c) Main conversational prompt with JSON-only response
@@ -422,7 +760,7 @@ RESPONSE FORMAT (IMPORTANT):
 - Do not use markdown or code fences, just raw JSON.
     `.trim();
 
-    const historyBlock = buildHistoryBlock();
+    const historyBlock = buildHistoryBlock(session.history);
 
     const mainPrompt = `
 ${systemInstruction}
@@ -439,19 +777,17 @@ User's latest question:
 Now respond in JSON ONLY, following the required format exactly.
     `.trim();
 
-    const result = await openaiClient.responses.create({
-      model: COMPLETION_MODEL,
-      input: mainPrompt
-    });
-
-    const rawText = (result.output_text || "").trim();
+    const rawText = (await generateText(mainPrompt)).trim();
 
     // 6d) Parse JSON robustly
     let answer;
     let followUps = [];
+    // Set whenever the reply is a static template rather than a model answer.
+    let degraded = false;
 
     function useSafeFallback(reason) {
       console.warn("Using safe fallback answer because:", reason);
+      degraded = true;
 
       answer = `
 <p>I am here to provide general medical information, but something went wrong while formatting this reply.</p>
@@ -504,7 +840,16 @@ Now respond in JSON ONLY, following the required format exactly.
       useSafeFallback("JSON parse error.");
     }
 
-    addToHistory("assistant", answer);
+    answer = sanitizeAnswerHtml(answer);
+
+    // A reply made entirely of disallowed markup sanitizes down to nothing;
+    // fall back rather than sending the client an empty bubble.
+    if (!htmlToPlainText(answer)) {
+      useSafeFallback("Answer was empty after sanitization.");
+      answer = sanitizeAnswerHtml(answer);
+    }
+
+    addToHistory(session, "assistant", htmlToPlainText(answer));
 
     // -----------------------------------------------------
     // Decide when to show sources:
@@ -536,21 +881,30 @@ Now respond in JSON ONLY, following the required format exactly.
       answer,
       sources,
       disclaimer,
-      followUps
+      followUps,
+      degraded
     };
 
     console.log(
       `POST /ask 200 - question='${question.slice(
         0,
         80
-      )}...' (retrieved ${retrieved.length} chunks, treatAsHealth=${treatAsHealth}, usedCorpus=${usedCorpus})`
+      )}...' (retrieved ${retrieved.length} chunks via ${lastRetrievalMode}, treatAsHealth=${treatAsHealth}, usedCorpus=${usedCorpus})`
     );
 
     return res.json(responsePayload);
   } catch (err) {
-    console.error("Error in /ask with OpenAI/RAG:", err);
-    const fallback = buildMockResponse(question, true);
-    addToHistory("assistant", fallback.answer);
+    console.error("Error in /ask with generation/RAG:", err);
+
+    // Cite only documents retrieval actually returned for a health question;
+    // an off-topic question gets no sources at all.
+    const fallbackSources =
+      treatAsHealth && retrieved.length
+        ? buildSourcesFromRetrieved(retrieved, 2)
+        : [];
+
+    const fallback = buildMockResponse(question, true, fallbackSources);
+    addToHistory(session, "assistant", fallback.answer);
     return res.json(fallback);
   }
 });
@@ -560,7 +914,9 @@ Now respond in JSON ONLY, following the required format exactly.
 // ---------------------------------------------------------
 
 app.post("/reset", (req, res) => {
-  conversationHistory = [];
+  // Only touches the caller's own session.
+  const session = getSession(req, res);
+  session.history = [];
   return res.json({ ok: true, message: "Conversation history cleared." });
 });
 
@@ -568,6 +924,42 @@ app.post("/reset", (req, res) => {
 // 8) Start server
 // ---------------------------------------------------------
 
-app.listen(PORT, () => {
-  console.log(`Server listening on http://localhost:${PORT}`);
-});
+// Only listen when run directly, so tests can import the helpers below
+// without starting a server or loading the embedding model.
+const isRunDirectly =
+  process.argv[1] && path.resolve(process.argv[1]) === __filename;
+
+if (isRunDirectly) {
+  app.listen(PORT, () => {
+    console.log(`Server listening on http://localhost:${PORT}`);
+    console.log(
+      `Generation: ${llmProvider()} / ${llmModel()} — embeddings: local / ${embeddingModel()}`
+    );
+    // Load the local model and build corpus embeddings once, after the server
+    // is accepting requests.
+    initSemanticIndex();
+  });
+}
+
+// Exported for testing. These are all pure except initSemanticIndex.
+export {
+  app,
+  chunkText,
+  tokenize,
+  jaccardSimilarity,
+  retrieveLexicalPassages,
+  cosineSimilarity,
+  isLikelyHealthQuestion,
+  sanitizeAnswerHtml,
+  htmlToPlainText,
+  buildSourcesFromRetrieved,
+  buildMockResponse,
+  initSemanticIndex,
+  retrieveRelevantPassages,
+  embeddingsReady,
+  medicalCorpus,
+  LEXICAL_MIN_SCORE,
+  SIMILARITY_THRESHOLD,
+  RETRIEVAL_TOP_K,
+  HEALTH_SEMANTIC_CONFIDENCE
+};
